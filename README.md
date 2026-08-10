@@ -1,456 +1,634 @@
-# Patent claim search
+# Patent Claim Search
 
-Claim-level prior-art search over 640 US vehicle patent applications
-(2024–2025), built for the Thinkstruct take-home.
+My submission for the Thinkstruct software engineering co-op take-home.
 
-```bash
-pip install -r requirements.txt
-python -m patentsearch.cli build                    # one-off, ~10 min on CPU
-python -m patentsearch.api                          # http://127.0.0.1:5000
-```
+I built a search engine over the 640 US vehicle patent applications in the
+provided dataset. You give it a description of an invention, a claim, or a patent
+number, and it returns the **individual claims** most likely to read on it.
+
+Everything below is real output from running the code in this repo.
+
+**Contents**
+
+| | |
+|---|---|
+| [How to run it](#how-to-run-it) | install and three commands |
+| [Part 1 — the search engine](#part-1--the-search-engine) | what it does, with examples |
+| [Fixing the data](#fixing-the-data-the-part-that-mattered-most) | eight defects I found and repaired |
+| [Hybrid filters and timing](#hybrid-filters-and-how-long-they-take) | the filters, and what they cost |
+| [Part 2 — running this at scale](#part-2--running-this-at-scale) | design doc + working pipeline demo |
+| [Part 3 — two-phase search](#part-3--two-phase-search) | the enhancement I picked |
+| [How I handled messy data](#how-i-handled-messy-data) | my choices, stated explicitly |
+| [What I'd do next](#what-id-do-next) | limitations |
 
 ---
 
-## The problem I chose to solve
+## How to run it
+
+```bash
+pip install -r requirements.txt
+python -m patentsearch.cli build     # one-off: builds the index, ~10 min on a CPU
+python -m patentsearch.api           # then open http://127.0.0.1:5000
+```
+
+The build step embeds 30,860 pieces of text and caches the result, so it only
+happens once. After that, startup takes a few seconds. The first run also
+downloads two models from HuggingFace (~180 MB total).
+
+Four commands cover everything:
+
+| Command | What it does |
+|---|---|
+| `python -m patentsearch.cli stats` | Prints my data-cleaning report. Runs in 2 seconds, no models needed — **the quickest way to see what I did.** |
+| `python -m patentsearch.cli search "..."` | Search from the terminal. |
+| `python -m patentsearch.api` | Web UI + JSON API. |
+| `python -m eval.evaluate` | Regenerates every number I quote, into [`eval/results.md`](eval/results.md). |
+
+---
+
+## Part 1 — the search engine
+
+### The problem I chose to solve
 
 > **Given a description of an invention, an existing claim, or a patent number,
 > find the individual claims most likely to read on it — under the constraints a
 > patent examiner actually works with.**
 
-Two choices follow from that framing and shape everything else.
+The key decision I made is that **search returns claims, not documents.** An
+examiner checking novelty needs to know *"claim 7 of US20240109369 covers this"*,
+not *"this 40-page filing is somewhat related"*. So I index each claim and each
+description paragraph separately, then group them back under their patent for
+display, showing the specific claims that matched as evidence.
 
-**Retrieval is claim-level, not document-level.** An examiner assessing novelty
-needs *"claim 7 of US20240109369 covers this"*, not *"this 40-page filing is
-broadly relevant"*. So the unit of retrieval is a single claim or paragraph, and
-chunks are grouped back into patents only for display, each patent carrying the
-specific claims that matched as evidence.
+### How it works
 
-**The corpus is damaged, and fixing it is most of the work.** The JSON was
-produced by an XML parser that quietly corrupted the exact text search depends
-on. Embedding a broken corpus with a good model gives you confident nonsense, so
-the ingest layer is where this submission spends its effort — and the effect is
-measured, not asserted (§3).
+Two scoring methods, combined:
 
-### Four things the measurements say
+- **BM25** — classic keyword scoring. I wrote this myself (~50 lines of numpy)
+  rather than pulling in a library.
+- **Semantic similarity** — sentence embeddings from `all-MiniLM-L6-v2`, so a
+  query matches claims that mean the same thing in different words.
 
-1. **Repairing the ingest is worth +6.7 points of nDCG@10** on description
-   search — more than any retrieval change I made (§3.1.1).
-2. **Pre-filtering makes the scan 6× cheaper** under a narrow constraint, but
-   end-to-end latency does not move, because at this corpus size the query is
-   encoder-bound rather than scan-bound. Both halves of that matter (§3.3).
-3. **BM25 alone beats the bi-encoder alone** on every accuracy metric, at 1 ms
-   against 42. The hybrid wins by adding to a strong lexical baseline, not by
-   replacing it (§3.4).
-4. **The off-the-shelf cross-encoder does not beat phase one** on this
-   evaluation, at any blend. Reported as measured, with the diagnosis and the
-   fix (§4).
+Each result shows both scores (`lex` and `sem`) so you can see *why* it matched.
+
+### Example: plain English query
+
+```
+$ python -m patentsearch.cli search "tire tread with silica compound for wet grip" -n 3
+
+20 chunk hits from 10,411 candidates in 34 ms   [filters: none]
+
+ 1. TIRE COMPRISING A DUAL-LAYER TREAD
+    US20250042202  |  B60C1100FI  |  filed 2025-02-06  |  score 0.916
+      - Claim 6 (depends on 4)  [lex 1.00 / sem 0.49]
+        The pneumatic tire of claim 4 or 5 , wherein the wet traction of the second
+        tread compound is higher than the wet traction of the first tread...
+      - Claim 4 (independent)  [lex 0.63 / sem 0.48]
+        a first layer comprising a first tread compound having a loss modulus E″ a
+        second layer comprising a second tread compound having a loss modulus E″...
+
+ 2. SUSTAINABLE TIRE
+    US20240109369  |  B60C100FI  |  filed 2024-04-04  |  score 0.751
+      - Claim 5 (depends on 1)  [lex 0.50 / sem 0.63]
+        The tire according to claim 1 , wherein said tread rubber composition
+        comprises from 50 phr to 160 phr of bio-based...
+      - Claim 6 (depends on 5)  [lex 0.46 / sem 0.58]
+        The tire according to claim 5 , wherein said silica is selected from rice
+        husk ash silica and sugarcane ash...
+
+ 3. HIGH MILEAGE RUBBER COMPOSITION FOR A RADIAL MEDIUM TRUCK (RMT) TIRE TREAD
+    US20250108663  |  B60C100FI  |  filed 2025-04-03  |  score 0.744
+      - Claim 5 (depends on 1)  [lex 0.53 / sem 0.59]
+        The tire tread of claim 1 , wherein the rubber composition comprises no
+        more than 2 phr...
+```
+
+Note that it labels each claim as independent or dependent, and says which claim
+it depends on. That information was not in the source data — I reconstructed it
+(see the next section).
+
+### Example: prior art for an existing patent
+
+Give it a document number and it uses that patent's **own independent claims** as
+the query, excluding the patent itself from the results:
+
+```
+$ python -m patentsearch.cli patent 20240051333 -n 3
+
+prior art for US20240051333: "SPOKE" (B60B104FI)
+
+20 chunk hits from 10,411 candidates in 47 ms   [filters: none]
+
+ 1. CARBON FIBER REINFORCED THERMOPLASTIC SPOKE AND MANUFACTURING METHOD FOR THE SAME
+    US20240208263  |  B60B502FI  |  filed 2024-06-27  |  score 0.456
+      - Claim 4 (depends on 3)  [lex 0.20 / sem 0.67]
+        The spoke as claimed in claim 3 , wherein the spoke has a thread formed on a
+        peripheral surface of the tube of one of the at least one connecting unit...
+
+ 2. REINFORCED-RUBBER SPOKE FOR A NON-PNEUMATIC TIRE
+    US20240092123  |  B60C714FI  |  filed 2024-03-21  |  score 0.434
+      - Claim 13 (independent)  [lex 0.12 / sem 0.71]
+        an annular tread for contacting ground; a shearband supporting the tread; and
+        a connecting structure for connecting the shearband to a wheel hub, the
+        connecting structure comprising a plurality of a reinforced-rubber spokes...
+
+ 3. WHEEL ASSEMBLY
+    US20240239136  |  B60B1900FI  |  filed 2024-07-18  |  score 0.432
+      - Claim 17 (dependent, parent unrecoverable)  [lex 0.12 / sem 0.71]
+        wherein a plurality of spokes are provided at an outer peripheral surface of
+        the driving body and arranged along a driving circumferential direction...
+```
+
+Look at the `lex` scores here — 0.09 to 0.20, i.e. almost no keyword overlap. All
+three results were found by meaning alone. This is the case where the semantic
+half earns its keep.
+
+### The web UI
+
+`python -m patentsearch.api` serves a single-page interface at
+`http://127.0.0.1:5000`. It's one HTML file with no build step, so there's no npm
+install to fight with. You can type a query or a patent number (it detects a bare
+document number and switches to prior-art mode automatically), set the filters,
+and see the matched claims with their scores.
 
 ---
 
-## 1. Running it
+## Fixing the data — the part that mattered most
 
-```bash
-pip install -r requirements.txt
-```
+Before writing any search code, I profiled all 640 patents. **The JSON has been
+damaged by whatever XML parser produced it**, in ways that break exactly the text
+search depends on. Embedding a broken corpus with a good model just gives you
+confident nonsense, so I spent most of my time here.
 
-| Command | What it does |
-|---|---|
-| `python -m patentsearch.cli stats` | The data-cleaning report — every decision the loader makes, counted. Runs in seconds, no model needed. |
-| `python -m patentsearch.cli build` | Builds and caches the index. **~10 min on CPU**, once; afterwards startup is a few seconds. |
-| `python -m patentsearch.api` | Flask API + web UI at `http://127.0.0.1:5000`. |
-| `python -m eval.evaluate` | Regenerates every number in [`eval/results.md`](eval/results.md). |
+I found eight distinct problems. Every one is verified with a count, and every
+fix is counted too, so the effect is measurable rather than assumed:
 
-First run downloads two models from HuggingFace (~180 MB): `all-MiniLM-L6-v2`
-for retrieval and `ms-marco-MiniLM-L-6-v2` for reranking.
-
-**Searching from the command line**
-
-```bash
-# natural language
-python -m patentsearch.cli search "tire tread with silica compound for wet grip"
-
-# hybrid: semantic query + examiner-style metadata constraints
-python -m patentsearch.cli search "spoke fastening" --class B60B --abstract-keyword rim
-
-# two-phase search with the cross-encoder (part 3; opt-in, see §4 for why)
-python -m patentsearch.cli search "run-flat sidewall reinforcement" --rerank
-
-# prior art for a patent already in the corpus, using its own independent claims
-python -m patentsearch.cli patent 20240051333 --rerank
-```
-
-In the web UI, typing a bare document number switches automatically to prior-art
-mode.
-
----
-
-## 2. Repository map
-
-```
-patentsearch/
-  clean.py      every text repair, one function each, each one counted
-  corpus.py     JSON -> patents + chunks, and the missing-data decisions
-  index.py      BM25 postings, dense vectors, metadata filter indexes
-  search.py     hybrid retrieval + pre-filtering
-  rerank.py     part 3: cross-encoder second phase
-  cli.py        command line
-  api.py        Flask API
-web/index.html  single-file UI, no build step
-scale/
-  DESIGN.md     part 2: the system at 10M patents, with costs
-  queue.py      part 2 PoC: ingestion job queue, retries, dead-letter
-  dashboard.py  part 2 PoC: live status dashboard
-  Dockerfile    containerised query service
-eval/
-  evaluate.py   the harness behind every number below
-  results.md    generated output
-```
-
----
-
-## 3. Part 1: the search engine
-
-### 3.1 The ingest problem
-
-I profiled all 640 patents before writing any retrieval code. Eight distinct
-defects, each verified and counted:
-
-| # | Defect | Scale | What I do |
+| # | What's wrong | How much | What I did |
 |---|---|---|---|
-| 1 | **Fused reference numerals** — `"the first cover element13is arranged"` | 14,313 texts; 73% of description paragraphs, 0.3% of claims | Split into `element 13 is`. **Split, never delete**: this corpus is tyres and wheels, and deleting the digits turns the tyre size `125/65R19` into `125/65R`. The tokeniser drops bare numerals, so BM25 gets the benefit without the loss. |
-| 2 | **Canceled claims** — `"1 - 21 . (canceled)"` | 167 of 10,578 | Dropped. One of them spells it `(cancelled)`. |
-| 3 | **Stripped claim preambles** — claim 1 of `20240059096` begins `"a rim body formed in a cylindrical shape;"` | 585 of 640 first claims | Reconstructed — see below. |
-| 4 | **Cross-document boilerplate** — `"Variations in the present invention are possible…"` | 92 paragraphs, 475 instances | Fingerprinted and dropped. |
-| 5 | **Present-but-empty fields** | 119 of 640 patents (18.6%) have an all-empty description | Kept, flagged, counted — see §5. |
-| 6 | **Invisible Unicode** — `U+2062` INVISIBLE TIMES and friends | 403 occurrences | Stripped. They silently fuse tokens; you cannot see them in a diff. |
-| 7 | **Claim numbers as text** — `"2 . The tire assembly of…"` | 7,190 of 10,411 | Parsed into metadata, stripped from the indexed text. |
-| 8 | **Unbalanced parentheses** — `"a semicircular plate ("` | 175 claims (1.7%), 91 paragraphs | Unmatched brackets removed. |
+| 1 | **Reference numerals fused into words** — `"the first cover element13is arranged"` | 14,313 texts — 73% of all description paragraphs | Split into `element 13 is`. **Split, not delete** — see below. |
+| 2 | **Canceled claims still present** — `"1 - 21 . (canceled)"` | 167 of 10,578 | Dropped. They have no legal effect. One spells it `(cancelled)`. |
+| 3 | **Claim 1 has no preamble** — it starts mid-sentence: `"a rim body formed in a cylindrical shape;"` | 585 of 640 first claims | Reconstructed — see below. |
+| 4 | **Boilerplate repeated across filings** — `"Variations in the present invention are possible…"` | 92 paragraphs, 475 copies | Fingerprinted and dropped. It matches almost any query in the domain. |
+| 5 | **Fields that exist but are empty** | 119 of 640 patents (18.6%) have an all-empty description | Kept and flagged, not dropped — see [my choices](#how-i-handled-messy-data). |
+| 6 | **Invisible Unicode characters** — `U+2062` INVISIBLE TIMES and friends | 403 occurrences | Stripped. These silently glue two words into one and you can't see them. |
+| 7 | **Claim numbers left in the text** — `"2 . The tire assembly of…"` | 7,190 claims | Parsed out into proper metadata. |
+| 8 | **Unmatched brackets** — `"a semicircular plate ("` | 175 claims, 91 paragraphs | Removed the orphan brackets. The parser deleted what was inside them. |
 
-Two of these were more interesting than they first looked.
+### Two of these were more interesting than they looked
 
-**Preambles are recoverable from the dependent claims.** The obvious repair is
-to prepend the title, but titles are often a bare `"SPOKE"`. The dependent
-claims survived intact and name the invention in the patent's own words —
-`"2 . The tire assembly of claim 1 wherein…"`. Mining the most frequent such
-noun phrase reconstructs `"A tire assembly, comprising:"` from the document
-itself. **1,518 claims** get a preamble this way; only **339** fall back to the
-title. Claims that still start with an article kept theirs and are left alone.
+**Why I split the fused numerals instead of deleting them.** The obvious fix is
+to delete the stray digits. I didn't, because this dataset is about wheels and
+tyres: deleting digits turns the tyre size `125/65R19` into `125/65R`, destroying
+a real search term. Splitting loses nothing, and since my tokeniser ignores
+standalone numbers, BM25 gets the benefit anyway.
 
-**Claim numbering is recoverable from list position.** Claim numbers are
-sequential and the JSON preserves order, so a missing number can be read off its
-neighbours. That lifts numbered claims from 69% to **91%**, and the recovered
-numbering is monotonic in 638 of 640 patents. Where a canceled range makes the
-arithmetic ambiguous, it stays unknown rather than guessed.
+**The missing preambles can be recovered from the patent itself.** The easy fix
+is to paste the title on the front, but titles are often a bare word like
+`"SPOKE"`. Then I noticed the *dependent* claims survived intact, and they name
+the invention in the patent's own words: `"2 . The tire assembly of claim 1
+wherein…"`. So I mine the most common phrase they use to refer back, and rebuild
+claim 1 as `"A tire assembly, comprising:"`. **1,518 claims get a real preamble
+this way**, and only 339 fall back to the title.
 
-That second repair exposed a subtler problem. Claims that lost their number also
-lost their lead-in, so `"wherein the passageway includes a tube…"` looks like an
-independent claim but is a dependent one with its head cut off. Prepending a
-preamble to those would have been actively wrong. Classifying them as fragments
-brings independent claims per patent from an implausible 5.2 down to **3.1**,
-which matches how patents are really drafted.
+I also recovered the missing claim numbers from list position — claim numbers run
+in sequence and the JSON preserves order, so a gap can be read off its
+neighbours. That took claims with a known number from 69% to **91%**, and the
+result is correctly ordered in 638 of the 640 patents.
 
-**Displayed text stays verbatim.** Every chunk keeps two versions: `text_raw`
-for display and `text_index` for BM25 and the encoder. In a legal setting the
-words shown have to be the words filed, so no normalisation reaches the UI. The
-one exception is unmatched brackets, which the applicant never filed — they are
-damage introduced between the filing and us.
+That fix then exposed a subtler bug in my own first attempt. Claims that lost
+their number *also* lost their opening line, so `"wherein the passageway includes
+a tube…"` looks like an independent claim but is really a dependent one with its
+head cut off. Adding a preamble to those would have been actively wrong. Once I
+detected and labelled them separately, independent claims per patent dropped from
+an implausible 5.2 to **3.1**, which is what real patents look like.
 
-### 3.1.1 What the cleaning is worth
+**One rule I held throughout: the text shown to the user is the text that was
+filed.** Every chunk stores two versions — a verbatim one for display and a
+cleaned one for searching. In a legal product you can't quietly reword a claim.
+The only exception is those orphan brackets, which the applicant never filed
+either.
 
-Same queries, same retriever, raw corpus versus cleaned. On **claims**:
+### The cleaning report
+
+```
+$ python -m patentsearch.cli stats
+
+Patents
+    seen                                        640
+    kept                                        640
+    dropped (a required field was missing)        0
+    kept but with no description text           119
+
+Claims
+    seen                                     10,578
+    dropped (canceled)                          167
+    numbered in the source                    7,190
+    number recovered from list position       2,336
+    dependent, lead-in unrecoverable          1,350
+    indexed                                  10,411
+    preamble rebuilt from dependent claims    1,518
+    preamble fell back to the title             339
+
+Description paragraphs
+    slots in source JSON                     42,040
+    dropped (empty string)                   20,819
+    dropped (under 100 chars)                   937
+    dropped (cross-document boilerplate)        475
+    indexed                                  19,809
+
+Repairs applied to indexed text
+    texts with fused reference numerals      14,313
+    texts with invisible characters              17
+    texts with orphan parentheses               263
+    distinct boilerplate paragraphs found        92
+```
+
+### Was the cleaning worth it? I measured it
+
+I built the index twice — once from the raw JSON, once cleaned — and ran the same
+queries through both. On **claims**:
 
 | Corpus | hit@1 | recall@10 | MRR@10 | nDCG@10 |
 |---|:---:|:---:|:---:|:---:|
-| Raw JSON, no cleaning | 0.908 | 0.975 | 0.936 | 0.699 |
+| Raw JSON | 0.908 | 0.975 | 0.936 | 0.699 |
 | **Cleaned** | 0.925 | 0.983 | 0.947 | 0.716 |
 
-Every metric moves the right way, but I would not oversell this: with 120
-queries the standard error on hit@1 is ~2.4 points, so a +1.7 point move is
-inside the noise. The defensible claim is that cleaning does not hurt, and that
-the corpus is materially more correct — 1,857 claims recover a preamble, 167
-dead claims leave, 91% of claims carry a usable number.
+Everything improves, but I won't oversell it: with 120 queries the margin of
+error on hit@1 is about 2.4 points, so a 1.7-point gain is inside the noise.
 
-The claims scope is also the wrong place to look for the headline repair: fused
-numerals affect 0.3% of claims and **73% of description paragraphs**. Running
-the same ablation over descriptions, with BM25 only so it is exactly
-reproducible and needs no embeddings:
+The claims are also the wrong place to look, because fused numerals affect 0.3%
+of claims but **73% of description paragraphs**. Running the same comparison on
+descriptions:
 
 | Corpus | hit@1 | recall@10 | MRR@10 | nDCG@10 |
 |---|:---:|:---:|:---:|:---:|
-| Raw JSON, no cleaning | 0.828 | 0.899 | 0.852 | 0.622 |
+| Raw JSON | 0.828 | 0.899 | 0.852 | 0.622 |
 | **Cleaned** | 0.818 | 0.899 | 0.851 | **0.689** |
 
-**+6.7 points of nDCG@10**, with hit rate unchanged. That shape is the giveaway:
-cleaning does not find documents that were previously unfindable, it stops junk
-— boilerplate definitions, figure captions, numeral-mangled tokens — from
-occupying slots in the top 10. Which is exactly what an examiner notices.
+**+6.7 points of nDCG@10**, with the hit rate unchanged. That shape tells you
+what the cleaning actually does: it doesn't find documents that were previously
+unfindable, it stops junk — boilerplate, figure captions, mangled tokens — from
+taking up slots in the top 10. Which is the thing a user actually notices.
 
-### 3.2 Retrieval
+This was a bigger gain than any retrieval change I made.
 
-**Hybrid scoring.** BM25 (implemented directly, ~50 lines over numpy) blended
-with dense cosine similarity from `all-MiniLM-L6-v2`, min-max normalised, `α =
-0.5`. Lexical matching matters more in patents than in most domains — claim
-language is deliberately precise and a term of art is not a synonym — so BM25
-earns its half.
+---
 
-**Chunk scope.** Claims and abstracts by default; description paragraphs are
-available with `--scope all`. Claims are the legally enforceable text, which is
-what claim mapping is about.
+## Hybrid filters, and how long they take
 
-**Query types.** Free text, a pasted claim, or a document number (which uses
-that patent's own independent claims as the query and excludes itself).
+The brief asked for three filters, and I added a fourth I found useful:
 
-### 3.3 Hybrid filtering, and why it makes search faster
+- **classification code prefix** — `B60B` for vehicle wheels
+- **keywords in the title or abstract**
+- **an exact title**
+- **independent claims only** — examiners usually start there
 
-Metadata constraints are applied **before** scoring, never after:
+Example, combining a semantic query with two filters:
 
-* **Classification prefix** — patents are stored sorted by CPC code, so `B60B`
-  resolves by two binary searches to a *contiguous* patent range, and therefore
-  to a contiguous block of chunk rows. No predicate is evaluated per row.
-* **Scope** — chunk rows for each scope are precomputed as a sorted array, so
-  restricting a patent range to claims only is two more binary searches rather
-  than a scan over the range.
-* **Title / abstract keywords** — inverted index per field, intersected as
-  sorted integer arrays.
-* **Exact title** — hash lookup.
+```
+$ python -m patentsearch.cli search "spoke fastening to the rim" --class B60B --abstract-keyword rim -n 3
 
-BM25 benefits from the same layout: postings are stored in ascending row order,
-so a contiguous candidate range slices each postings list by binary search
-instead of scattering into a corpus-sized buffer. Both halves of the hybrid
-score therefore cost what the filter left behind, not what the corpus holds.
+20 chunk hits from 1,092 candidates in 19 ms   [filters: class=B60B, abstract~rim]
 
-120 queries, claims scope. **Scan** is the candidate-scoring pass; **end-to-end**
-adds the constant cost of embedding the query.
+ 1. VEHICLE WHEEL RIM
+    US20240300262  |  B60B104FI  |  filed 2024-09-12  |  score 0.946
+      - Claim 16 (depends on 15)  [lex 0.94 / sem 0.61]
+        The rim according to claim 15 , wherein said engagement surface is in a spoke
+        nipple connected to said spoke and said spoke nipple is an external spoke...
 
-| Constraint | chunks scored | scan ms | end-to-end ms |
+ 2. V-SHAPED WHEEL SPOKE
+    US20240399787  |  B60B102FI  |  filed 2024-12-05  |  score 0.946
+      - Claim 8 (depends on 6)  [lex 0.98 / sem 0.58]
+        The V-shaped wheel spoke according to claim 6 , wherein the fastening cap and
+        the connection part are integrally formed as a single piece by carbon fiber...
+```
+
+The filter took the search from 10,411 candidates down to 1,092.
+
+### Timing, with and without the filters
+
+The brief asked me to time this. Here's the measurement — **scan** is the actual
+searching, **end-to-end** includes embedding the query:
+
+| Filter | chunks scored | scan ms | end-to-end ms |
 |---|:---:|:---:|:---:|
-| no filter | 10,411 | 10.8 | 65 |
-| classification `B60B` | 4,782 | 6.7 | 72 |
-| classification `B60C` | 5,209 | 7.1 | 67 |
+| none | 10,411 | 10.8 | 65 |
+| `B60B` | 4,782 | 6.7 | 72 |
+| `B60C` | 5,209 | 7.1 | 67 |
 | `B60B` + abstract keyword *spoke* | 355 | **1.9** | 61 |
 | title keyword *tire* | 4,043 | 5.8 | 68 |
 | independent claims only | 1,984 | 3.8 | 62 |
-| *naive post-filter, same constraint* | 10,411 | 11.9 | 77 |
+| *the naive way, same filter* | 10,411 | 11.9 | 77 |
 
-**Commentary.**
+### What I did to make it fast, and what I noticed
 
-The naive implementation scores all 10,411 chunks and discards what fails the
-filter, which is why hybrid search has a reputation for being expensive. Pushing
-the constraint down into candidate selection instead makes the scan **6× cheaper**
-under a narrow filter (11.9 ms → 1.9 ms) for identical results: the query gets
-faster the more specific the examiner is, rather than slower.
+**I apply the filters before scoring, not after.** The naive version — which I
+also timed, on the last row — scores all 10,411 claims and then throws away
+whatever fails the filter. Doing it the other way round makes the scan **6×
+faster** (11.9 ms → 1.9 ms) for identical results. So a search gets *cheaper* the
+more specific the examiner is, rather than more expensive.
 
-**But look at the end-to-end column, because it is the more useful finding.** It
-is flat, and the differences there are noise. At this corpus size the query is
-*encoder-bound*, not scan-bound — embedding one query with MiniLM on CPU costs
-~55 ms regardless of how many chunks follow, so a 10 ms saving disappears into
-it. Reporting only the end-to-end number would have hidden a real 6× improvement;
-reporting only the scan number would have implied a speedup a user cannot feel.
+Three things made that possible:
 
-That ratio is also what tells you when the work pays off. The scan grows with the
-corpus and the encode does not: at 640 patents the scan is about a sixth of the
-query, at
-10M patents it dominates completely and the pre-filter becomes the whole game.
-The immediate win at *this* size is different and cheaper — cache query
-embeddings, since examiners re-run near-identical searches all day.
+1. **I store the patents sorted by classification code.** A prefix like `B60B` is
+   then just a range, found with two binary searches, instead of a test applied
+   to every row.
+2. **An offsets array maps each patent to its rows**, so a patent filter turns
+   into row numbers without scanning anything.
+3. **Embeddings are pre-normalised float32**, so the similarity search is a
+   single matrix multiply over just the candidates — and when the candidates are
+   a contiguous range it doesn't even need to copy them.
 
-The three things that made the scan difference:
+**But look at the end-to-end column, because that's the more useful finding.**
+It's flat — the differences there are just noise. At this corpus size the query
+is limited by *embedding the query* (~55 ms on a CPU, the same no matter what
+follows), not by the search. A 9 ms saving vanishes into it.
 
-1. **Sorting the corpus by the filter key.** A CPC prefix becomes an integer
-   range instead of a predicate evaluated per row.
-2. **A CSR-style offsets array** mapping patents to chunk rows, so a patent
-   filter expands to row ids without scanning.
-3. **Pre-normalised float32 embeddings**, making cosine a single BLAS matmul
-   over the candidate submatrix — no per-query normalisation, and a plain view
-   rather than a copy when the candidate set is contiguous.
+I could have reported only the scan number and implied a 6× speedup a user can't
+feel, or only the end-to-end number and hidden a real improvement. Both would
+have been misleading, so the table shows both.
 
-What I would add next, in order of value: caching query embeddings in Redis
-(examiners re-run near-identical searches all day); an int8 quantised vector
-path; and the selectivity-aware planner described in
-[`scale/DESIGN.md §7`](scale/DESIGN.md) — at 500M vectors pre-filtering stops
-being a free win, because an ANN index cannot seek into an arbitrary subset, and
-broad filters are better served by post-filtering with over-fetch.
+That ratio also tells you when the work pays off. The scan grows with the corpus
+and the embedding doesn't: at 640 patents the scan is about a sixth of the query,
+but at 10M patents it dominates completely and pre-filtering becomes the whole
+game. The cheaper win at *this* size is different — cache query embeddings, since
+examiners re-run near-identical searches all day.
 
-### 3.4 Does the hybrid actually earn its keep?
+### Does combining BM25 and embeddings actually help?
 
-| Mode | hit@1 | recall@10 | MRR@10 | nDCG@10 | subclass@10 | ms |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| BM25 only | 0.892 | 0.975 | 0.928 | **0.717** | 0.953 | **1** |
-| Bi-encoder only | 0.817 | 0.933 | 0.853 | 0.540 | 0.970 | 42 |
-| **Hybrid** (α = 0.5) | **0.925** | **0.983** | **0.947** | 0.716 | 0.970 | 39 |
+I checked instead of assuming:
 
-Worth reading carefully rather than skipping to the bold row. **BM25 alone beats
-the bi-encoder alone on every accuracy metric**, and does it in 1 ms instead of
-42. That is not the usual story about semantic search, and it is not an accident:
-patent claims are written in deliberately precise language where a term of art is
-not interchangeable with its synonym, and a general-purpose sentence encoder
-trained on web text has never seen most of this vocabulary.
+| Mode | hit@1 | recall@10 | MRR@10 | nDCG@10 | ms |
+|---|:---:|:---:|:---:|:---:|:---:|
+| BM25 only | 0.892 | 0.975 | 0.928 | **0.717** | **1** |
+| Embeddings only | 0.817 | 0.933 | 0.853 | 0.540 | 42 |
+| **Both (50/50)** | **0.925** | **0.983** | **0.947** | 0.716 | 39 |
 
-The hybrid still wins where it counts — hit@1 and MRR — so it is the default. But
-it wins by *adding* semantics to a strong lexical baseline, not by replacing it,
-and on nDCG@10 it is a tie. Anyone starting this problem by reaching for
-embeddings alone would ship something worse than `BM25` in 50 lines, which is the
-main reason the α parameter is exposed and the modes are measured separately.
+**BM25 on its own beats the embeddings on their own, on every accuracy measure,
+and does it in 1 ms instead of 42.** That surprised me, but it makes sense:
+patent claims use deliberately precise language where a term of art isn't
+interchangeable with its synonym, and a general-purpose sentence model trained on
+web text has never seen most of this vocabulary.
+
+The combination still wins where it counts — top-1 and MRR — so it's the default.
+But it wins by *adding* meaning to a strong keyword baseline, not by replacing it.
+Anyone who started this problem by reaching straight for embeddings would have
+shipped something worse than 50 lines of BM25.
 
 ---
 
-## 4. Part 3: two-phase search
+## Part 2 — running this at scale
 
-**Why this enhancement.** Phase one embeds the query and every chunk
-*independently*, which is exactly what makes it fast enough to scan a corpus —
-and exactly what limits it. A bi-encoder can tell that a claim is about wheel
-bearings without noticing that the query wants the bearing preloaded while the
-candidate describes it free-floating. A cross-encoder reads query and candidate
-together, so every token attends to both sides. It is far too slow to run over
-30,000 chunks, which is the whole reason it runs second, over the ~100
-candidates phase one already found.
+[**`scale/DESIGN.md`**](scale/DESIGN.md) is the write-up: the components, the
+pipelines, a Postgres schema to start from, how errors are handled, what to
+monitor, and a cost breakdown. The headline numbers for 10M patents (≈500M
+searchable chunks):
 
-**Implementation.** `cross-encoder/ms-marco-MiniLM-L-6-v2` rescores the top 100,
-and the final ranking is `blend × phase1 + (1 − blend) × cross_encoder`.
+- **under $100** of compute for the one-off backfill — the surprise is that
+  embedding the entire US patent corpus is cheap
+- **~$3,800/month** to run, which is about **$0.0013 per query**
+- the number that drives the architecture: those embeddings are 768 GB as
+  float32, 192 GB as int8, or **24 GB compressed** — that single choice decides
+  whether the index fits on three machines or thirty
 
-120 queries. The cross-encoder is scored once per query and the weights are
-recombined from those scores, so sweeping five blends costs one pass.
+It also has an honest section on what will break, including the one I think is
+most likely to bite: pre-filtering is strictly better at 640 patents but *not* at
+500M, because an approximate index can't seek into an arbitrary subset. At scale
+you need a planner that pre-filters for narrow constraints and post-filters for
+broad ones.
 
-| Blend | hit@1 | recall@10 | MRR@10 | nDCG@10 |
-|---|:---:|:---:|:---:|:---:|
-| 1.0 — phase 1 only | **0.933** | **0.983** | **0.951** | **0.717** |
-| 0.7 — the default when enabled | 0.917 | 0.983 | 0.943 | 0.675 |
-| 0.5 | 0.917 | 0.975 | 0.938 | 0.640 |
-| 0.3 | 0.858 | 0.975 | 0.899 | 0.589 |
-| 0.0 — pure cross-encoder | 0.808 | 0.933 | 0.846 | 0.521 |
+### What I built as the proof of concept
 
-**The result, stated plainly: on this evaluation the off-the-shelf reranker does
-not beat phase one at any blend, and the more weight it gets, the worse the
-ranking.** So reranking ships **off by default**, and `0.7` is the setting used
-when it is switched on.
+I picked the **ingestion pipeline's control plane**, because that's the part that
+decides whether a 10M-patent backfill is actually operable. Embedding models and
+vector databases are commodities; knowing *which of 200,000 shards failed, why,
+and whether it's safe to retry* is what you get paged about at 2am.
 
-I would rather report that than tune until a table looks good. Three things are
-worth saying about it.
-
-*It is not a truncation bug.* That was my first hypothesis — a ~700-character
-abstract plus a claim overflowing the 512-token budget would silently cut the
-candidate in half. I measured it: the median pair is 144 tokens, the longest
-334. Nothing is being truncated. The model is simply out of domain — MS MARCO
-trains on short web questions against passages, and a patent abstract matched
-against formal claim language is a different task.
-
-*An earlier run said the opposite, and it was noise.* At 40 queries the sweep
-showed `blend = 0.7` beating phase one on hit@1 (0.975 vs 0.950). At 120 queries
-that reversed. With ~120 binary trials the standard error on hit@1 is about
-2.4 points, so differences of that size are not real. The sample size is now the
-same across every table for exactly this reason.
-
-*The evaluation is biased against the reranker.* Relevance here means "came from
-the same document", and abstract and claims share drafting vocabulary, which is
-precisely what the lexical half of phase one already exploits. A cross-encoder
-optimises topical relevance, which this proxy does not reward. That does not
-rescue the result, but it does mean the honest conclusion is "not demonstrated
-on this proxy", not "cross-encoders do not work for patents".
-
-**Cost.** Phase 2 adds roughly 5 s per query for 100 candidates on this CPU
-(4.5-6.7 s across runs) against ~65 ms for phase 1. That ratio is the argument for two-phase search in one line:
-you cannot afford this model over a corpus, you can afford it over a shortlist.
-On a GPU it is roughly 50 ms; ONNX export and a distilled reranker are the
-standard next steps.
-
-**What I would do next**, and the reason the pipeline is built this way: fine-tune
-the reranker on in-domain pairs — the other enhancement in the brief, which this
-one sets up. Positive pairs are free here (a patent's abstract against its own
-claims, or claims within a family). The hard negatives are the valuable part,
-and this evaluation already produces them: same-subclass claims that phase one
-ranks in the top 10 and that are not relevant. The measurement harness is the
-prerequisite for that work, which is why building it mattered more than getting
-a green number out of a pretrained model.
-
----
-
-## 5. Data handling decisions
-
-The brief asks that these be stated explicitly.
-
-* **A patent is dropped only if it lacks `doc_number`, `title`, or any claims.**
-  No patent in this sample is dropped for that reason — all 640 have all eight
-  fields present.
-* **Patents with an empty `detailed_description` are kept.** 119 of 640 (18.6%)
-  have a description that is entirely empty strings. They still have a title, an
-  abstract and claims, which is everything claim mapping needs; discarding a
-  fifth of the corpus would be an unforced loss. They are flagged
-  `has_description=False`, contribute no paragraph chunks, and are labelled in
-  the UI.
-* **Presence and content are counted separately.** A field that exists but holds
-  `[""]` is reported as empty, never as missing.
-* **Canceled claims are dropped**; they have no legal effect.
-* **Duplicate claims across patents are kept.** Identical claims in different
-  filings are a genuine prior-art signal, not noise.
-
-`python -m patentsearch.cli stats` prints the full report.
-
----
-
-## 6. Part 2: scale
-
-[`scale/DESIGN.md`](scale/DESIGN.md) covers the 10M-patent system: components,
-pipelines, a Postgres schema to start from, error handling, observability, and
-costs (**under $100** of compute for the one-off backfill, **~$3,800/month**
-steady state, about **$0.0013/query**).
-
-The proof of concept is the ingestion control plane — the part that decides
-whether a backfill is operable, since embedding models and vector stores are
-commodities but knowing *which of 200,000 shards failed and why* is what you get
-paged about.
+It's a SQLite job queue with real workers:
 
 ```bash
 python -m scale.queue seed
-python -m scale.dashboard                                 # terminal 1 -> :5001
-python -m scale.queue run --workers 4 --fail-rate 0.15    # terminal 2
+python -m scale.dashboard                                 # terminal 1 → :5001
+python -m scale.queue run --workers 4 --fail-rate 0.35    # terminal 2
 ```
 
-Atomic job claiming across 4 workers, bounded retries with exponential backoff,
-a dead-letter state, per-shard reconciliation counters, and a live dashboard
-reading real job state. Failures are injected on purpose so the retry and
-dead-letter paths are visible rather than merely described.
+```
+$ python -m scale.queue run --workers 4 --fail-rate 0.35
 
-Running it surfaced a real scale bug worth having found early: the sharded
-pipeline produces **31,325** chunks where the single-process build produces
-**30,860**. Boilerplate detection needs to see a paragraph repeat across ≥5
-patents, and a 10-patent shard cannot. Any cross-document rule — boilerplate,
-family dedup, IDF — has to run as a second global pass, not inside the per-shard
-worker.
+  pending  64  done   0  dead  0
+  ...
+  pending   0  done  61  dead  3
+
+64 shards
+  dead        3
+  done       61
+
+  records ingested   610
+  chunks produced    29,792
+  mean shard time    206 ms
+  total attempts     86 (retries included)
+
+  dead letter queue (3):
+    patents_ipa240509.json  simulated transient failure (malformed XML entity)
+```
+
+86 attempts for 64 shards, so 22 failures were retried and recovered; 3 gave up
+after three tries and landed in the dead-letter queue with their error message
+attached. `python -m scale.queue requeue` puts them back. There's also a live
+dashboard on `:5001` reading the same database, so you can watch shards move
+through pending → running → done while failures retry.
+
+I inject failures on purpose (`--fail-rate`) so the retry and dead-letter paths
+are actually exercised, rather than just described in a document.
+
+**Running it found a real bug I'd otherwise have shipped.** The sharded pipeline
+produced 31,325 chunks where the single-process build produces 30,860. The reason:
+detecting repeated boilerplate needs to see a paragraph appear across ≥5 patents,
+and a 10-patent shard can't. Any cross-document rule — boilerplate, duplicate
+detection, IDF — has to run as a second global pass, not inside the per-shard
+worker. That's exactly the kind of thing that never pages anyone and just shows
+up as "search feels worse this quarter", so I'm glad the PoC surfaced it. It's
+written up in the design doc.
 
 ---
 
-## 7. Demo script
+## Part 3 — two-phase search
 
-Two minutes, in this order:
+### Why I picked this one
 
-1. `python -m patentsearch.cli stats` — the ingest report. Eight defects, counted.
-2. Web UI: search *"tire tread with silica compound for wet grip"*. Point at the
-   claim-level evidence under each patent and the `lex / sem` breakdown.
-3. Add the `B60B` class filter and an abstract keyword — watch **chunks scored**
-   drop from 10,411 to a few hundred.
-4. Type `20240051333` — the UI switches to prior-art mode and queries with that
-   patent's own independent claims.
-5. Tick **Cross-encoder rerank** on the same query to show phase 2 and its cost.
-6. `python -m scale.dashboard` beside `python -m scale.queue run --workers 4
-   --fail-rate 0.4` — shards move through the queue, failures retry, some
-   dead-letter.
+Phase one embeds the query and every claim *separately*. That's what makes it
+fast enough to scan a whole corpus, and it's also its limit: it can tell that a
+claim is about wheel bearings without noticing that my query wants the bearing
+*preloaded* while the claim describes it free-floating.
+
+A cross-encoder reads the query and the claim *together*, so every word can
+attend to both sides. It's far too slow to run over 30,000 claims — which is
+precisely why it runs second, over the ~100 candidates phase one has already
+narrowed down to. That two-stage shape is the standard answer, and I wanted to
+build it and find out whether it earns its cost here.
+
+I use `cross-encoder/ms-marco-MiniLM-L-6-v2`, and the final ranking is
+`blend × phase1 + (1 − blend) × cross_encoder`.
+
+```
+$ python -m patentsearch.cli search "non-pneumatic tire with polymeric spokes" --rerank -k 10 -n 2
+
+10 chunk hits from 10,411 candidates in 3842 ms (retrieve 35 + rerank 3805)   [filters: none]
+
+ 1. NON-PNEUMATIC TIRE WITH Y-SHAPED SPOKE STRUCTURE
+    US20240326516  |  B60C714FI  |  filed 2024-10-03  |  score 0.982
+      - Claim 11 (independent)  [lex 0.90 / sem 0.75 / ce +5.23]
+        a plurality of spokes positioned between a shear band and a hub, wherein the
+        plurality of spokes each have a Y-shaped architecture composed of: a first
+        side comprising a first leg and a second leg extending along the same plane...
+      - Claim 15 (independent)  [lex 0.86 / sem 0.75 / ce +5.29]
+        a first set of spokes extending between a shear band and a hub, wherein the
+        spokes of the first set have three legs positioned in a Y-shaped architecture...
+
+ 2. NON-PNEUMATIC TIRE
+    US20250050683  |  B60C714FI  |  filed 2025-02-13  |  score 0.877
+      - Claim 4 (depends on 1)  [lex 0.83 / sem 0.71 / ce +5.75]
+        The non-pneumatic tire according to claim 1 , wherein the supporting elements
+        are rubber spokes comprising cords extending within the rubber...
+```
+
+Note the timing split: **35 ms to retrieve, 3,805 ms to rerank.** That ratio is
+the whole argument for two-phase search in one line — you can't afford this model
+over a corpus, but you can afford it over a shortlist.
+
+### The result, reported as I measured it
+
+I swept the blend weight across 120 queries:
+
+| Blend | hit@1 | recall@10 | MRR@10 | nDCG@10 |
+|---|:---:|:---:|:---:|:---:|
+| 1.0 — no reranking | **0.933** | **0.983** | **0.951** | **0.717** |
+| 0.7 — my default when it's on | 0.917 | 0.983 | 0.943 | 0.675 |
+| 0.5 | 0.917 | 0.975 | 0.938 | 0.640 |
+| 0.3 | 0.858 | 0.975 | 0.899 | 0.589 |
+| 0.0 — cross-encoder alone | 0.808 | 0.933 | 0.846 | 0.521 |
+
+**The off-the-shelf reranker doesn't beat phase one on my evaluation, at any
+weight, and the more I trust it the worse it gets.** So reranking ships turned
+off, and `--rerank` is opt-in.
+
+I'd rather report that than tune until a table looks good. Three things are worth
+saying about it:
+
+**It isn't a truncation bug.** That was my first theory — a 700-character
+abstract plus a claim could overflow the model's 512-token limit and silently cut
+the claim in half. I measured it: the median pair is 144 tokens, the longest 334.
+Nothing is being truncated. The model is simply out of its domain. MS MARCO
+trains on short web questions against passages; a patent abstract against formal
+claim language is a different problem.
+
+**An earlier run of mine said the opposite, and it was noise.** At 40 queries the
+sweep showed `blend = 0.7` *beating* phase one (hit@1 0.975 vs 0.950). At 120
+queries it reversed. With ~120 yes/no trials the margin of error on hit@1 is
+about 2.4 points, so a difference that size means nothing. I now use the same
+sample size across every table for this reason.
+
+**My evaluation is biased against the reranker.** "Relevant" here means "came
+from the same patent", and an abstract shares drafting vocabulary with its own
+claims — which is exactly what the keyword half of phase one already exploits. A
+cross-encoder optimises topical relevance, which my proxy doesn't reward. That
+doesn't rescue the result, but it does mean the honest conclusion is "not
+demonstrated on this proxy", not "cross-encoders don't work for patents".
+
+**What I'd do next, and why this was still the right thing to build:** fine-tune
+the reranker on in-domain pairs — which is the other enhancement in the brief,
+and this one sets it up. Positive pairs are free here (a patent's abstract
+against its own claims). The hard negatives are the valuable part, and this
+evaluation already produces them: same-subclass claims that phase one ranks in
+the top 10 and that aren't actually relevant. The measurement harness is the
+prerequisite for that work, which is why building it mattered more to me than
+getting a green number out of a pretrained model.
+
+### How I measured any of this
+
+There are no relevance labels in the dataset, so I built a proxy: **use each
+patent's abstract as the query, and treat that patent's own claims as the correct
+answers.** An abstract and its claims describe one invention in deliberately
+different registers — plain summary versus formal claim language — so linking
+them is the same abstract-to-claim alignment that prior-art search relies on, and
+it needs no hand-labelling. I only ever search claims, so the abstract itself is
+never in the searchable set.
+
+Its limits, plainly: matching an invention to its *own* claims is easier than
+finding *other* patents that read on it. **Use these numbers to compare
+configurations against each other, not as prior-art accuracy.** Real examiner
+citations from the USPTO would be the proper fix and it's the first thing I'd add.
+
+Everything is in [`eval/results.md`](eval/results.md), regenerated by
+`python -m eval.evaluate`.
 
 ---
 
-## 8. Honest limitations
+## How I handled messy data
 
-* **The evaluation is a surrogate.** Abstract-to-own-claims retrieval needs no
-  annotation, but it measures matching an invention to *its own* claims, which
-  is easier than finding *other* patents that read on it. The numbers compare
-  configurations against each other; they are not prior-art accuracy. Real
-  examiner citations from the USPTO would be the fix.
-* **640 patents is not 10M.** Everything here fits in memory, and several
-  choices that are optimal at this size — exhaustive scan, pre-filtering,
-  corpus-wide boilerplate detection — invert at scale. `DESIGN.md §7` says where.
-* **Long claims truncate.** The encoder stops at 512 tokens; the longest claim
-  here is 4,829 characters, so its tail is invisible to semantic search.
-* **The reranker is out of domain.** `ms-marco-MiniLM` is trained on web search,
-  not patent claim language. Fine-tuning it on claim/citation pairs is the
-  obvious next step and the one I would take first.
-* **No patent-family deduplication.** Continuations repeat claims almost
-  verbatim, so a top-10 can contain several versions of one invention.
+The brief asked me to state these choices explicitly.
+
+- **I drop a patent only if it has no `doc_number`, no `title`, or no claims.**
+  No patent in this dataset is dropped for that reason — all 640 have all eight
+  fields present.
+- **I keep the 119 patents with an empty `detailed_description`** (18.6% of the
+  dataset). They still have a title, an abstract and claims, which is everything
+  claim mapping needs, so throwing away a fifth of the corpus would be a
+  self-inflicted loss. They're flagged `has_description=False`, contribute no
+  paragraphs, and are labelled in the UI.
+- **I count "field is missing" and "field is empty" separately.** A field that
+  exists but holds `[""]` is reported as empty, never as missing.
+- **I drop canceled claims** (167). They have no legal effect.
+- **I keep claims that are duplicated across patents.** Identical claims in
+  different filings are a genuine prior-art signal, not noise.
+
+---
+
+## What I'd do next
+
+Honest limitations, in the order I'd tackle them:
+
+1. **Get real relevance labels.** My evaluation compares configurations but can't
+   tell me whether actual prior art is being found. USPTO examiner citations are
+   free and would fix this.
+2. **Fine-tune the reranker** on in-domain pairs (see Part 3).
+3. **Handle long claims.** The encoder stops at 512 tokens and the longest claim
+   here is 4,829 characters, so its tail is invisible to semantic search. Sliding
+   windows fix it at the cost of more vectors.
+4. **Deduplicate patent families.** Continuations repeat claims almost verbatim,
+   so a top-10 can contain several versions of one invention.
+5. **Cache query embeddings.** The cheapest available latency win at this size,
+   since ~55 ms of every 65 ms query is embedding the query text.
+
+And the general caveat: **640 patents is not 10M.** Several choices that are
+optimal here — exhaustive scanning, pre-filtering, corpus-wide boilerplate
+detection — invert at scale. `scale/DESIGN.md §7` says where and why.
+
+---
+
+## Where things are
+
+```
+patentsearch/
+  clean.py      the eight text repairs, one function each, all counted
+  corpus.py     JSON -> patents + claims/paragraphs; the missing-data decisions
+  index.py      BM25 postings, embeddings, and the filter indexes
+  search.py     hybrid scoring + pre-filtering
+  rerank.py     Part 3: the cross-encoder second phase
+  cli.py        command line
+  api.py        Flask API
+web/index.html  the whole UI, one file, no build step
+scale/
+  DESIGN.md     Part 2: the 10M-patent system, with costs
+  queue.py      Part 2 PoC: job queue with retries and dead-letter
+  dashboard.py  Part 2 PoC: live status dashboard
+  Dockerfile    containerised query service
+eval/
+  evaluate.py   the harness behind every number in this README
+  results.md    its output
+data/           the 640-patent sample, committed so results reproduce
+```
+
+Built with Python, numpy, sentence-transformers and Flask. No vector database or
+search engine dependency — BM25, the filter indexes and the ranking are all
+written out in this repo, which felt like the point of the exercise.
