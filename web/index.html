@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Patent Claim Search</title>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #fff; --ink: #1a1a1a; --muted: #6b6b6b;
+    --line: #e4e4e0; --accent: #1f4ed8; --accent-soft: #eef2ff; --chip: #f1f1ee;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  header { border-bottom: 1px solid var(--line); background: var(--panel); }
+  .wrap { max-width: 940px; margin: 0 auto; padding: 0 24px; }
+  header .wrap { padding-top: 22px; padding-bottom: 22px; }
+  h1 { margin: 0 0 3px; font-size: 19px; font-weight: 620; letter-spacing: -0.2px; }
+  .sub { color: var(--muted); font-size: 13px; }
+
+  form { margin: 22px 0 0; }
+  .row { display: flex; gap: 8px; }
+  input[type=text] {
+    flex: 1; padding: 11px 13px; border: 1px solid var(--line); border-radius: 7px;
+    font-size: 15px; background: var(--panel); color: var(--ink);
+  }
+  input[type=text]:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  button {
+    padding: 11px 20px; border: 0; border-radius: 7px; background: var(--accent);
+    color: #fff; font-size: 15px; font-weight: 550; cursor: pointer;
+  }
+  button:disabled { opacity: .55; cursor: default; }
+
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 9px; align-items: center; }
+  .filters input { padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
+                   font-size: 13px; width: 150px; background: var(--panel); }
+  .filters select { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px;
+                    font-size: 13px; background: var(--panel); }
+  label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px;
+                 color: var(--muted); cursor: pointer; }
+
+  .meta { margin: 20px 0 14px; font-size: 13px; color: var(--muted); }
+  .meta b { color: var(--ink); font-weight: 600; }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 9px;
+          padding: 16px 18px; margin-bottom: 11px; }
+  .card h2 { margin: 0 0 5px; font-size: 15.5px; font-weight: 600; line-height: 1.35; }
+  .card h2 a { color: inherit; text-decoration: none; }
+  .card h2 a:hover { color: var(--accent); }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 11px; }
+  .tag { font-size: 11.5px; padding: 2.5px 8px; border-radius: 20px; background: var(--chip);
+         color: var(--muted); font-variant-numeric: tabular-nums; }
+  .tag.rank { background: var(--accent); color: #fff; font-weight: 600; }
+  .tag.score { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  .evidence { border-left: 2px solid var(--line); padding: 2px 0 2px 13px; margin-top: 10px; }
+  .evidence .lbl { font-size: 11.5px; color: var(--accent); font-weight: 600;
+                   text-transform: uppercase; letter-spacing: .4px; }
+  .evidence .lbl span { color: var(--muted); font-weight: 400; text-transform: none;
+                        letter-spacing: 0; margin-left: 7px; }
+  .evidence p { margin: 4px 0 0; font-size: 13.5px; color: #333; }
+  .restored { font-style: italic; color: var(--muted); }
+  .empty { padding: 30px 0; color: var(--muted); text-align: center; }
+  footer { color: var(--muted); font-size: 12px; padding: 26px 0 40px; }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <h1>Patent Claim Search</h1>
+  <div class="sub">Claim-level prior-art retrieval over US vehicle patent applications, 2024&ndash;2025.</div>
+  <form id="f">
+    <div class="row">
+      <input type="text" id="q" placeholder="Describe an invention, paste a claim, or enter a document number such as 20240051333" autocomplete="off">
+      <button type="submit" id="go">Search</button>
+    </div>
+    <div class="filters">
+      <input type="text" id="cls" placeholder="Class prefix (B60B)">
+      <input type="text" id="title" placeholder="Title keywords">
+      <input type="text" id="abstract" placeholder="Abstract keywords">
+      <select id="scope">
+        <option value="claims">Claims</option>
+        <option value="description">Description</option>
+        <option value="all">Claims + description</option>
+      </select>
+      <label class="toggle"><input type="checkbox" id="rerank"> Cross-encoder rerank (slow)</label>
+      <label class="toggle"><input type="checkbox" id="independent"> Independent claims only</label>
+    </div>
+  </form>
+</div></header>
+
+<div class="wrap">
+  <div class="meta" id="meta"></div>
+  <div id="results"></div>
+  <footer id="foot"></footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => (s || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+async function run(event) {
+  if (event) event.preventDefault();
+  const query = $('q').value.trim();
+  if (!query) return;
+
+  $('go').disabled = true;
+  $('meta').textContent = 'Searching…';
+  $('results').innerHTML = '';
+
+  // A bare 11-digit number is a document number, so run a prior-art search.
+  const isDoc = /^\d{8,12}$/.test(query);
+  const params = new URLSearchParams({
+    [isDoc ? 'patent' : 'q']: query,
+    scope: $('scope').value,
+    rerank: $('rerank').checked ? '1' : '0',
+    independent: $('independent').checked ? '1' : '0',
+  });
+  for (const [id, key] of [['cls', 'class'], ['title', 'title'], ['abstract', 'abstract']]) {
+    if ($(id).value.trim()) params.set(key, $(id).value.trim());
+  }
+
+  try {
+    const response = await fetch('/api/search?' + params);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'search failed');
+    render(data, isDoc);
+  } catch (err) {
+    $('meta').textContent = '';
+    $('results').innerHTML = '<div class="empty">' + esc(err.message) + '</div>';
+  } finally {
+    $('go').disabled = false;
+  }
+}
+
+function render(data, isDoc) {
+  const timing = data.rerank_ms
+    ? `${data.elapsed_ms} ms (retrieve ${data.phase1_ms} + rerank ${data.rerank_ms})`
+    : `${data.elapsed_ms} ms`;
+  $('meta').innerHTML = `<b>${data.patents.length}</b> patents `
+    + `&middot; scored <b>${data.candidates_scored.toLocaleString()}</b> chunks `
+    + `&middot; ${timing} &middot; filters: ${esc(data.filters)}`
+    + (isDoc ? ' &middot; <b>prior-art mode</b>' : '');
+
+  if (!data.patents.length) {
+    $('results').innerHTML = '<div class="empty">No matches. Try loosening the filters.</div>';
+    return;
+  }
+
+  $('results').innerHTML = data.patents.map((p, i) => `
+    <div class="card">
+      <h2><a href="${p.url}" target="_blank" rel="noopener">${esc(p.title)}</a></h2>
+      <div class="tags">
+        <span class="tag rank">#${i + 1}</span>
+        <span class="tag score">${p.score.toFixed(3)}</span>
+        <span class="tag">US${p.doc_number}</span>
+        <span class="tag">${esc(p.classification)}</span>
+        <span class="tag">filed ${p.filing_date}</span>
+        ${p.has_description ? '' : '<span class="tag">no description in source</span>'}
+      </div>
+      ${p.hits.map(h => `
+        <div class="evidence">
+          <div class="lbl">${esc(h.label)}
+            <span>lex ${h.lexical.toFixed(2)} &middot; sem ${h.semantic.toFixed(2)}${
+              h.rerank === null ? '' : ' &middot; ce ' + h.rerank.toFixed(2)}</span></div>
+          <p>${h.preamble_restored
+              ? `<span class="restored">${esc(h.preamble_restored)} </span>` : ''}${
+              esc(h.text.slice(0, 420))}${h.text.length > 420 ? '…' : ''}</p>
+        </div>`).join('')}
+    </div>`).join('');
+}
+
+$('f').addEventListener('submit', run);
+
+fetch('/api/stats').then(r => r.json()).then(s => {
+  $('foot').textContent =
+    `${s.patents.toLocaleString()} patents, ${s.chunks.toLocaleString()} indexed chunks. `
+    + `Italicised text marks a claim preamble reconstructed during ingest.`;
+});
+</script>
+</body>
+</html>
