@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Generated artefacts - rebuilt by `python -m patentsearch.cli build`
+index_cache/
+scale/pipeline.db
+scale/pipeline.db-wal
+scale/pipeline.db-shm
+data/_shard_tmp/
+
+.DS_Store
+.idea/
+.vscode/
