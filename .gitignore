@@ -4,12 +4,19 @@ __pycache__/
 venv/
 env/
 
-# Generated artefacts - rebuilt by `python -m patentsearch.cli build`
-index_cache/
+# Build artefacts, regenerated on demand
+index_cache/*
 scale/pipeline.db
 scale/pipeline.db-wal
 scale/pipeline.db-shm
 data/_shard_tmp/
+
+# Exception: the prebuilt embeddings for the full corpus are committed, so the
+# search engine runs straight after `pip install` with no build step. They are
+# regenerated automatically if the ingest pipeline changes, because the cache
+# filename is a hash of the text being embedded.
+!index_cache/embeddings-47d9505e84c8.npy
+!index_cache/embeddings-47d9505e84c8.json
 
 .DS_Store
 .idea/

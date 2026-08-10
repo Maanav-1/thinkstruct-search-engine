@@ -27,13 +27,21 @@ Everything below is real output from running the code in this repo.
 
 ```bash
 pip install -r requirements.txt
-python -m patentsearch.cli build     # one-off: builds the index, ~10 min on a CPU
 python -m patentsearch.api           # then open http://127.0.0.1:5000
 ```
 
-The build step embeds 30,860 pieces of text and caches the result, so it only
-happens once. After that, startup takes a few seconds. The first run also
-downloads two models from HuggingFace (~180 MB total).
+**There's no build step — I've committed the prebuilt index.** Embedding the
+30,860 pieces of text takes about 10 minutes on a CPU, so rather than make you
+wait for it I've included the result (`index_cache/`, 45 MB). Startup is a few
+seconds.
+
+If you'd rather build it yourself, delete `index_cache/` and run
+`python -m patentsearch.cli build`. The cache filename is a hash of the text
+being embedded, so it regenerates automatically if anything in the ingest
+pipeline changes — it can't go stale on you.
+
+The first run does download two models from HuggingFace (~180 MB): one for
+retrieval, one for the Part 3 reranker.
 
 Four commands cover everything:
 
@@ -42,7 +50,7 @@ Four commands cover everything:
 | `python -m patentsearch.cli stats` | Prints my data-cleaning report. Runs in 2 seconds, no models needed — **the quickest way to see what I did.** |
 | `python -m patentsearch.cli search "..."` | Search from the terminal. |
 | `python -m patentsearch.api` | Web UI + JSON API. |
-| `python -m eval.evaluate` | Regenerates every number I quote, into [`eval/results.md`](eval/results.md). |
+| `python -m eval.evaluate` | Regenerates every number I quote, into [`eval/results.md`](eval/results.md). This one does build its own two smaller indexes (~6 min), since it compares a cleaned corpus against an uncleaned one. |
 
 ---
 
@@ -627,6 +635,7 @@ eval/
   evaluate.py   the harness behind every number in this README
   results.md    its output
 data/           the 640-patent sample, committed so results reproduce
+index_cache/    prebuilt embeddings, committed so there's no build step
 ```
 
 Built with Python, numpy, sentence-transformers and Flask. No vector database or
