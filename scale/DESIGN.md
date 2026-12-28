@@ -226,7 +226,7 @@ page anyone and shows up as "search feels worse this quarter".
    and B60C. Expect hot partitions and plan to split by CPC subclass with
    rebalancing.
 3. **Long claims exceed the encoder.** A 4,829-character claim (the longest
-   here) truncates at 512 tokens, so the tail is invisible to search. Sliding
+   here) truncates at 256 tokens, so the tail is invisible to search. Sliding
    windows fix it and multiply the vector count; decide deliberately.
 4. **Patent families are near-duplicates.** Continuations and international
    equivalents repeat claims almost verbatim. Without family-aware dedup, the

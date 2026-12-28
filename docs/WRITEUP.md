@@ -14,7 +14,7 @@ Everything below is real output from running the code in this repo.
 
 | | |
 |---|---|
-| [How to run it](#how-to-run-it) | install and three commands |
+| [How to run it](#how-to-run-it) | install and four commands |
 | [Part 1 — the search engine](#part-1--the-search-engine) | what it does, with examples |
 | [Fixing the data](#fixing-the-data--the-part-that-mattered-most) | eight defects I found and repaired |
 | [Hybrid filters and timing](#hybrid-filters-and-how-long-they-take) | the filters, and what they cost |
@@ -42,8 +42,8 @@ If you'd rather build it yourself, delete `index_cache/` and run
 being embedded, so it regenerates automatically if anything in the ingest
 pipeline changes — it can't go stale on you.
 
-The first run does download two models from HuggingFace (~180 MB): one for
-retrieval, one for the Part 3 reranker.
+The first run downloads the embedding model from HuggingFace (~90 MB). The Part 3
+reranker (another ~90 MB) downloads the first time you use `--rerank`.
 
 Four commands cover everything:
 
@@ -52,7 +52,7 @@ Four commands cover everything:
 | `python -m patentsearch.cli stats` | Prints my data-cleaning report. Runs in 2 seconds, no models needed — **the quickest way to see what I did.** |
 | `python -m patentsearch.cli search "..."` | Search from the terminal. |
 | `python -m patentsearch.api` | Web UI + JSON API. |
-| `python -m eval.evaluate` | Regenerates every number I quote, into [`eval/results.md`](../eval/results.md). This one does build its own two smaller indexes (~6 min), since it compares a cleaned corpus against an uncleaned one. |
+| `python -m eval.evaluate` | Regenerates the evaluation tables, into [`eval/results.md`](../eval/results.md). This one does build its own two smaller indexes, so allow 15 minutes or more on a CPU, since it compares a cleaned corpus against an uncleaned one. |
 
 ---
 
@@ -149,7 +149,7 @@ prior art for US20240051333: "SPOKE" (B60B104FI)
         the driving body and arranged along a driving circumferential direction...
 ```
 
-Look at the `lex` scores here — 0.09 to 0.20, i.e. almost no keyword overlap. All
+Look at the `lex` scores here — 0.12 to 0.20, i.e. almost no keyword overlap. All
 three results were found by meaning alone. This is the case where the semantic
 half earns its keep.
 
@@ -175,8 +175,8 @@ fix is counted too, so the effect is measurable rather than assumed:
 
 | # | What's wrong | How much | What I did |
 |---|---|---|---|
-| 1 | **Reference numerals fused into words** — `"the first cover element13is arranged"` | 14,313 texts — 73% of all description paragraphs | Split into `element 13 is`. **Split, not delete** — see below. |
-| 2 | **Canceled claims still present** — `"1 - 21 . (canceled)"` | 167 of 10,578 | Dropped. They have no legal effect. One spells it `(cancelled)`. |
+| 1 | **Reference numerals fused into words** — `"the first cover element13is arranged"` | 14,313 texts — 72% of all description paragraphs | Split into `element 13 is`. **Split, not delete** — see below. |
+| 2 | **Canceled claims still present** — `"1 - 21 . (canceled)"` | 167 of 10,578 | Dropped. They have no legal effect. |
 | 3 | **Claim 1 has no preamble** — it starts mid-sentence: `"a rim body formed in a cylindrical shape;"` | 585 of 640 first claims | Reconstructed — see below. |
 | 4 | **Boilerplate repeated across filings** — `"Variations in the present invention are possible…"` | 92 paragraphs, 475 copies | Fingerprinted and dropped. It matches almost any query in the domain. |
 | 5 | **Fields that exist but are empty** | 119 of 640 patents (18.6%) have an all-empty description | Kept and flagged, not dropped — see [my choices](#how-i-handled-messy-data). |
@@ -197,13 +197,13 @@ is to paste the title on the front, but titles are often a bare word like
 `"SPOKE"`. Then I noticed the *dependent* claims survived intact, and they name
 the invention in the patent's own words: `"2 . The tire assembly of claim 1
 wherein…"`. So I mine the most common phrase they use to refer back, and rebuild
-claim 1 as `"A tire assembly, comprising:"`. **1,518 claims get a real preamble
+the independent claims as `"A tire assembly, comprising:"`. **1,518 claims get a real preamble
 this way**, and only 339 fall back to the title.
 
 I also recovered the missing claim numbers from list position — claim numbers run
 in sequence and the JSON preserves order, so a gap can be read off its
 neighbours. That took claims with a known number from 69% to **91%**, and the
-result is correctly ordered in 638 of the 640 patents.
+result is correctly ordered in 580 of the 582 patents that have claim numbers.
 
 That fix then exposed a subtler bug in my own first attempt. Claims that lost
 their number *also* lost their opening line, so `"wherein the passageway includes
@@ -263,19 +263,19 @@ queries through both. On **claims**:
 | Raw JSON | 0.908 | 0.975 | 0.936 | 0.699 |
 | **Cleaned** | 0.925 | 0.983 | 0.947 | 0.716 |
 
-Everything improves, but I won't oversell it: with 120 queries the margin of
-error on hit@1 is about 2.4 points, so a 1.7-point gain is inside the noise.
+Everything improves, but I won't oversell it: with 120 queries the standard
+error on hit@1 is about 2.4 points (a 95% margin of roughly ±5), so a 1.7-point gain is inside the noise.
 
-The claims are also the wrong place to look, because fused numerals affect 0.3%
-of claims but **73% of description paragraphs**. Running the same comparison on
-descriptions:
+The claims are also the wrong place to look, because none of them have
+fused numerals, while **72% of description paragraphs** do. Running the same
+comparison on descriptions (BM25 only, 99 queries):
 
 | Corpus | hit@1 | recall@10 | MRR@10 | nDCG@10 |
 |---|:---:|:---:|:---:|:---:|
 | Raw JSON | 0.828 | 0.899 | 0.852 | 0.622 |
 | **Cleaned** | 0.818 | 0.899 | 0.851 | **0.689** |
 
-**+6.7 points of nDCG@10**, with the hit rate unchanged. That shape tells you
+**+6.7 points of nDCG@10**, with recall unchanged and hit@1 one point lower. That shape tells you
 what the cleaning actually does: it doesn't find documents that were previously
 unfindable, it stops junk — boilerplate, figure captions, mangled tokens — from
 taking up slots in the top 10. Which is the thing a user actually notices.
@@ -313,7 +313,7 @@ $ python -m patentsearch.cli search "spoke fastening to the rim" --class B60B --
         the connection part are integrally formed as a single piece by carbon fiber...
 ```
 
-The filter took the search from 10,411 candidates down to 1,092.
+(Output trimmed.) The filter took the search from 10,411 candidates down to 1,092.
 
 ### Timing, with and without the filters
 
@@ -335,7 +335,7 @@ searching, **end-to-end** includes embedding the query:
 **I apply the filters before scoring, not after.** The naive version — which I
 also timed, on the last row — scores all 10,411 claims and then throws away
 whatever fails the filter. Doing it the other way round makes the scan **6×
-faster** (11.9 ms → 1.9 ms) for identical results. So a search gets *cheaper* the
+faster** (11.9 ms → 1.9 ms). So a search gets *cheaper* the
 more specific the examiner is, rather than more expensive.
 
 Three things made that possible:
@@ -442,8 +442,8 @@ $ python -m scale.queue run --workers 4 --fail-rate 0.35
     patents_ipa240509.json  simulated transient failure (malformed XML entity)
 ```
 
-86 attempts for 64 shards, so 22 failures were retried and recovered; 3 gave up
-after three tries and landed in the dead-letter queue with their error message
+(Output trimmed.) 86 attempts for the 61 shards that finished, so 25 failures
+were retried and recovered. The other 3 gave up after three tries and landed in the dead-letter queue with their error message
 attached. `python -m scale.queue requeue` puts them back. There's also a live
 dashboard on `:5001` reading the same database, so you can watch shards move
 through pending → running → done while failures retry.
@@ -518,6 +518,9 @@ I swept the blend weight across 120 queries:
 | 0.3 | 0.858 | 0.975 | 0.899 | 0.589 |
 | 0.0 — cross-encoder alone | 0.808 | 0.933 | 0.846 | 0.521 |
 
+The 1.0 row differs slightly from the earlier hybrid row because this sweep
+re-sorts the hits, which can reorder tied scores.
+
 **The off-the-shelf reranker doesn't beat phase one on my evaluation, at any
 weight, and the more I trust it the worse it gets.** So reranking ships turned
 off, and `--rerank` is opt-in.
@@ -528,14 +531,15 @@ saying about it:
 **It isn't a truncation bug.** That was my first theory — a 700-character
 abstract plus a claim could overflow the model's 512-token limit and silently cut
 the claim in half. I measured it: the median pair is 144 tokens, the longest 334.
-Nothing is being truncated. The model is simply out of its domain. MS MARCO
+The token limit is never reached, because the code already cuts each claim at
+1,200 characters, and only 263 of the 10,411 claims are longer. The model is simply out of its domain. MS MARCO
 trains on short web questions against passages; a patent abstract against formal
 claim language is a different problem.
 
 **An earlier run of mine said the opposite, and it was noise.** At 40 queries the
 sweep showed `blend = 0.7` *beating* phase one (hit@1 0.975 vs 0.950). At 120
-queries it reversed. With ~120 yes/no trials the margin of error on hit@1 is
-about 2.4 points, so a difference that size means nothing. I now use the same
+queries it reversed. With ~120 yes/no trials the standard error on hit@1 is
+about 2.4 points (roughly ±5 at 95%), so a difference that size means nothing. I now use the same
 sample size across every table for this reason.
 
 **My evaluation is biased against the reranker.** "Relevant" here means "came
@@ -634,7 +638,7 @@ scale/
   dashboard.py  Part 2 PoC: live status dashboard
   Dockerfile    containerised query service
 eval/
-  evaluate.py   the harness behind every number in this README
+  evaluate.py   the harness behind the evaluation tables
   results.md    its output
 data/           the 640-patent sample, committed so results reproduce
 index_cache/    prebuilt embeddings, committed so there's no build step

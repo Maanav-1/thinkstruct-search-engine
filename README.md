@@ -32,23 +32,23 @@ $ python -m patentsearch.cli search "tire tread with silica compound for wet gri
         tread compound is higher than the wet traction of the first tread...
 ```
 
-`lex` and `sem` are the keyword and embedding scores, so you can see why a claim matched. (Output trimmed to the first claim.)
+`lex` and `sem` are the keyword and embedding scores, so you can see why a claim matched. (Output trimmed to the first claim. The date printed as `filed` is the publication date.)
 
 ## How it works
 
 - **Claims, not documents.** An examiner needs "claim 7 of this patent covers it", so each claim and description paragraph is indexed separately, then grouped under its patent.
 - **BM25 written by hand** in numpy, combined with `all-MiniLM-L6-v2` embeddings. There is no vector database.
-- **Filters run before scoring.** Patents are sorted by classification code, so a prefix like `B60B` is a range lookup. A narrow filter cut the scan from 11.86 ms to 1.87 ms. End to end you won't feel it at this size, because embedding the query dominates.
+- **Filters run before the embedding scan.** Patents are sorted by classification code, so a prefix like `B60B` is a range lookup. For one narrow filter, filtering first took 1.87 ms, against 11.86 ms for scoring everything and filtering afterwards. End to end you won't feel it at this size, because embedding the query dominates.
 - **A plan for 10M patents.** [`scale/DESIGN.md`](scale/DESIGN.md) covers schema, costs and failure handling, and `scale/queue.py` is a working job queue with retries and a dead-letter list.
 
 ## The part that mattered most: cleaning the data
 
 The source JSON was damaged in ways that break search. I found eight problems and counted every fix. Two examples:
 
-- **Reference numerals fused into words** (`element13is`) in 73% of description paragraphs. I split them instead of deleting the digits, because deleting would also destroy tire sizes like `125/65R19`.
-- **First claims with no opening line.** Dependent claims still name the invention ("The tire assembly of claim 1"), so I rebuilt 1,518 preambles from the patent's own words.
+- **Reference numerals fused into words** (`element13is`) in 72% of description paragraphs. I split them instead of deleting the digits, because deleting would also destroy tire sizes like `125/65R19`.
+- **Independent claims with no opening line.** Dependent claims still name the invention ("The tire assembly of claim 1"), so I rebuilt 1,518 preambles from the patent's own words.
 
-On description paragraphs, cleaning raised nDCG@10 from 0.622 to **0.689**, with recall unchanged and hit@1 one point lower. On claims the gain was small enough to be noise.
+On description paragraphs (BM25 only, 99 queries), cleaning raised nDCG@10 from 0.622 to **0.689**, with recall unchanged and hit@1 one point lower. On claims the gain was small enough to be noise.
 
 ## Run it
 
@@ -57,7 +57,7 @@ pip install -r requirements.txt
 python -m patentsearch.api           # http://127.0.0.1:5000
 ```
 
-The index is committed, so there is no build step. The first run downloads about 180 MB of models from HuggingFace.
+The index is committed, so there is no build step. The first run downloads the embedding model (about 90 MB) from HuggingFace. The reranker (another 90 MB) downloads the first time you use `--rerank`.
 
 | Command | What it does |
 |---|---|
@@ -68,7 +68,7 @@ The index is committed, so there is no build step. The first run downloads about
 ## Limits
 
 - Matching an abstract to its own claims is easier than finding other patents that read on it. **Use these numbers to compare configurations, not as prior-art accuracy.** Real examiner citations are the first thing I'd add.
-- With 120 queries, the margin of error on hit@1 is about 2.4 points.
+- With 120 queries, the standard error on hit@1 is about 2.4 points, so the 95% margin is roughly ±5.
 - Long claims are cut at the embedding model's token limit.
 - 640 patents is not 10M, and several choices here would flip at that scale.
 
